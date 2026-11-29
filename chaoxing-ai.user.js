@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         学习通 · AI智脑Pro
 // @namespace    https://github.com/Z-Fovik-RT/chaoxing-ai
-// @version      1.3.14.4
+// @version      1.3.14.6
+//  更新：v1.3.14.5 修复「视频播完不跳下一个视频」——补回网络错误自动切线路与回补未完成任务点，并新增播放完成兜底
 // @description  学习通AI智脑Pro | AI+题库双引擎自动答题 | 视频音频倍速播放 | 字体解密 | 章节自动导航 | 粘贴限制绕过 | 题目一键复制 | 反检测增强 | 作业/考试全自动 | 截图OCR搜题
 // @author       Z-Fovik-RT
 // @homepage     https://github.com/Z-Fovik-RT/chaoxing-ai
@@ -5659,25 +5660,51 @@ function cxai_missonVideo(dom, obj) {
                 media.addEventListener('timeupdate', onTimeUpdate);
             }
 
-            // 检查视频弹题（定时器在 ended 时清理）
+            // 检查视频弹题（定时器在播放完成时清理）
             var videoQuizTimer = setInterval(function () {
                 if (cxai_handleVideoQuiz(doc)) {
                     cxai_logger('视频弹题已处理', 'blue');
                 }
             }, 5000);
 
-            // 视频网络错误自动切换线路（定时器在 ended 时清理）
+            // 视频网络错误自动切换线路（定时器在播放完成时清理）
             var netErrorTimer = setInterval(function () {
                 cxai_handleVideoNetworkError(doc);
             }, 4000);
 
-            media.addEventListener('ended', () => {
-                cxai_logger(`${name} - ${mediaType} 已播放完成`);
-                media.removeEventListener('pause', resume);
+            // ── 播放完成兜底 ──
+            // 旧逻辑只靠 ended 事件切任务：若超星进度已到 100% 但 ended 未触发
+            // （播放器封装 / 倍速 / 网络错误卡死 / 弹题关闭后未自动续播），
+            // 就会一直停在当前视频，不跳下一个。这里每 3s 复核一次，满足即切换。
+            var _cxaiSwitched = false;
+            var _cxaiFinishVideo = function (reason) {
+                if (_cxaiSwitched) return;
+                _cxaiSwitched = true;
+                try { media.removeEventListener('pause', resume); } catch (_e) { /* empty */ }
                 clearInterval(intervalId);
                 clearInterval(videoQuizTimer);
                 clearInterval(netErrorTimer);
+                clearInterval(_cxaiFinishWatch);
+                cxai_logger(`${name} - ${mediaType} 播放完成（${reason}），准备处理下一个任务`, 'green');
                 setTimeout(cxai_switchMission, 1000);
+            };
+            var _cxaiFinishWatch = setInterval(function () {
+                if (_cxaiSwitched) return;
+                try {
+                    var m = doc.querySelector('video') || doc.querySelector('audio') || media;
+                    if (m && m.ended === true) { _cxaiFinishVideo('ended'); return; }
+                    if (m && isFinite(m.duration) && m.duration > 0 && m.currentTime >= m.duration - 0.5) {
+                        _cxaiFinishVideo('进度已满'); return;
+                    }
+                    if (dom && dom.length && dom[0] && dom[0].closest) {
+                        var ct = dom[0].closest('.ans-attach-ct, .ans-job-ct');
+                        if (ct && /ans-job-finished/.test(ct.className)) { _cxaiFinishVideo('任务点已完成'); return; }
+                    }
+                } catch (_e) { /* empty */ }
+            }, 3000);
+
+            media.addEventListener('ended', () => {
+                _cxaiFinishVideo('播放结束');
             });
         }
     }, 2500);
@@ -5689,17 +5716,44 @@ function cxai_missonVideo(dom, obj) {
     function cxai_handleVideoQuiz(doc) {
         var container = doc.querySelector('.ans-videoquiz');
         if (!container) return false;
+        // 已处理完成的弹题：不再重复作答/提交，只保证它保持隐藏
+        if (container.getAttribute('data-cxai-done') === '1') {
+            if (container.style.display !== 'none') container.style.display = 'none';
+            return true;
+        }
         var submitBtn = doc.querySelector('#videoquiz-submit');
         if (!submitBtn) return false;
+
+        var closeQuiz = function () {
+            var cb = container.querySelector('.ans-videoquiz-close, a[title=关闭]');
+            if (cb) cb.click();
+        };
+        // 收尾：答对/放弃后统一走这里。
+        // 超星弹题经常「答对了也不自动关闭」，点关闭按钮也未必可靠，
+        // 因此打上完成标记并强制隐藏，避免每 5 秒轮询重复作答、重复提交同一题。
+        var finishQuiz = function (logText, color) {
+            try { container.setAttribute('data-cxai-done', '1'); } catch (_e) { /* empty */ }
+            closeQuiz();
+            setTimeout(function () {
+                try {
+                    var c = doc.querySelector('.ans-videoquiz');
+                    if (c && c.parentNode && c.style.display !== 'none') {
+                        var cb2 = c.querySelector('.ans-videoquiz-close, a[title=关闭]');
+                        if (cb2) cb2.click();
+                        if (c.style.display !== 'none') c.style.display = 'none';
+                        cxai_logger('视频弹题层已收起', 'gray');
+                    }
+                } catch (_e) { /* empty */ }
+            }, 1200);
+            if (logText) cxai_logger(logText, color || 'green');
+        };
 
         // 清除已失败记录
         if (!window._cxaiFailedVideoQuizzes) window._cxaiFailedVideoQuizzes = {};
 
         var quizText = container.innerText || '';
         if (window._cxaiFailedVideoQuizzes[quizText] && window._cxaiFailedVideoQuizzes[quizText] >= 2) {
-            cxai_logger('视频弹题已重试2次，跳过', 'orange');
-            var closeBtn = container.querySelector('.ans-videoquiz-close, a[title=关闭]');
-            if (closeBtn) closeBtn.click();
+            finishQuiz('视频弹题已重试2次，跳过', 'orange');
             return true;
         }
 
@@ -5741,10 +5795,6 @@ function cxai_missonVideo(dom, obj) {
             if (/回答错误|答错了|回答不正确|请重新|再试一次|重试|不正确/.test(tip)) return 'fail';
             if (/回答正确|答对了|正确/.test(tip)) return 'ok';
             return '';
-        };
-        var closeQuiz = function () {
-            var cb = container.querySelector('.ans-videoquiz-close, a[title=关闭]');
-            if (cb) cb.click();
         };
         var submitQuiz = function () {
             var btn = doc.querySelector('#videoquiz-submit');
@@ -5799,10 +5849,9 @@ function cxai_missonVideo(dom, obj) {
                 if (triedBefore.indexOf(qi) === -1) attempts.push([qi]);
             }
             if (attempts.length === 0) {
-                cxai_logger('视频弹题所有选项均已尝试，关闭弹题', 'orange');
                 if (!window._cxaiFailedVideoQuizzes[quizText]) window._cxaiFailedVideoQuizzes[quizText] = 0;
                 window._cxaiFailedVideoQuizzes[quizText]++;
-                closeQuiz();
+                finishQuiz('视频弹题所有选项均已尝试，已收起', 'orange');
                 _releaseQuiz();
                 return;
             }
@@ -5811,29 +5860,37 @@ function cxai_missonVideo(dom, obj) {
             var tryOne = function () {
                 if (!container.parentNode) { _releaseQuiz(); return; }
                 if (attemptNo >= attempts.length || attemptNo >= 8) {
-                    cxai_logger('视频弹题多次提交仍未通过，关闭弹题', 'orange');
                     if (!window._cxaiFailedVideoQuizzes[quizText]) window._cxaiFailedVideoQuizzes[quizText] = 0;
                     window._cxaiFailedVideoQuizzes[quizText]++;
-                    closeQuiz();
+                    finishQuiz('视频弹题多次提交仍未通过，已收起', 'orange');
                     _releaseQuiz();
                     return;
                 }
                 var indexes = attempts[attemptNo++];
                 window._cxaiQuizTried[quizText] = (window._cxaiQuizTried[quizText] || []).concat(indexes);
                 if (!applyAttempt(indexes)) {
-                    closeQuiz();
+                    finishQuiz(null);
                     _releaseQuiz();
                     return;
                 }
                 cxai_logger('视频弹题第 ' + attemptNo + ' 次选择并提交', 'green');
                 setTimeout(function () {
                     if (!container.parentNode) { _releaseQuiz(); return; }
+                    // 提交前记下视频是否处于暂停（弹题出现时超星通常会把视频暂停）
+                    var _mediaBefore = doc.querySelector('video') || doc.querySelector('audio');
+                    var _wasPaused = !!(_mediaBefore && _mediaBefore.paused);
                     submitQuiz();
                     setTimeout(function () {
                         if (!container.parentNode) { _releaseQuiz(); return; }
-                        if (quizResultOf() === 'ok') {
-                            cxai_logger('视频弹题回答正确', 'green');
-                            closeQuiz();
+                        var result = quizResultOf();
+                        // 答对判定兜底：超星答对后有时提示文案不规范、弹层也不自动关闭，
+                        // 但视频会从暂停恢复播放。仅当「提交前暂停、提交后恢复播放」才认，
+                        // 避免视频本来就在播时误判成功（那样会把答错的题放过）。
+                        // 一旦判定答对，绝不能再换选项，否则会把已答对的答案改成错的。
+                        var media = doc.querySelector('video') || doc.querySelector('audio');
+                        var resumed = !!(_wasPaused && media && !media.paused && !media.ended);
+                        if (result === 'ok' || (result !== 'fail' && resumed)) {
+                            finishQuiz('视频弹题回答正确', 'green');
                             _releaseQuiz();
                             return;
                         }
@@ -5845,11 +5902,9 @@ function cxai_missonVideo(dom, obj) {
             tryOne();
         }).catch(function (_e) {
             // 暂停/题库失败/AI失败/垃圾答案：记录失败次数并关闭弹题，避免视频卡死在弹题层
-            cxai_logger('视频弹题搜题失败，跳过', 'orange');
             if (!window._cxaiFailedVideoQuizzes[quizText]) window._cxaiFailedVideoQuizzes[quizText] = 0;
             window._cxaiFailedVideoQuizzes[quizText]++;
-            var closeBtn = container.querySelector('.ans-videoquiz-close, a[title=关闭]');
-            if (closeBtn) closeBtn.click();
+            finishQuiz('视频弹题搜题失败，已跳过', 'orange');
             _releaseQuiz();
         });
         return true;
