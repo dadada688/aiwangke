@@ -1,4 +1,4 @@
-# 学习通 · AI智脑Pro（改进版）
+# 学习通 · AI智脑Pro（改进版）（安装方法中有视频教程）
 
 一个运行在浏览器里的用户脚本（Userscript），用于辅助学习通章节视频播放与答题。
 本仓库基于 [Z-Fovik-RT/chaoxing-ai](https://github.com/Z-Fovik-RT/chaoxing-ai) 修改，采用 MIT License，保留原作者署名。
@@ -73,6 +73,10 @@
 ---
 
 ## 二、安装方法（详细步骤）
+夸克网盘链接：https://pan.quark.cn/s/dbb90425a6a0
+迅雷网盘https://pan.xunlei.com/s/VP7Ws1T8MdRNywbsuVRpuJHCA1?pwd=6ft3
+百度网盘链接: https://pan.baidu.com/s/1U9xbyI9v4VEZYJeXam__aQ?pwd=1234 提取码: 1234
+_ʙɪʟɪᴍᴀᴛᴇ_
 
 ### 第 1 步：安装用户脚本管理器
 
