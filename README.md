@@ -74,9 +74,9 @@
 
 ## 二、安装方法（详细步骤）
 ---视频教程
-夸克网盘链接：https://pan.quark.cn/s/dbb90425a6a0
-迅雷网盘https://pan.xunlei.com/s/VP7Ws1T8MdRNywbsuVRpuJHCA1?pwd=6ft3
-百度网盘链接: https://pan.baidu.com/s/1U9xbyI9v4VEZYJeXam__aQ?pwd=1234 提取码: 1234
+- **夸克网盘链接：https://pan.quark.cn/s/dbb90425a6a0
+- **迅雷网盘https://pan.xunlei.com/s/VP7Ws1T8MdRNywbsuVRpuJHCA1?pwd=6ft3
+- **百度网盘链接: https://pan.baidu.com/s/1U9xbyI9v4VEZYJeXam__aQ?pwd=1234 提取码: 1234
 
 
 ### 第 1 步：安装用户脚本管理器
