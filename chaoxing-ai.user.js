@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通 · AI智脑Pro
 // @namespace    https://github.com/Z-Fovik-RT/chaoxing-ai
-// @version      1.3.14.6
+// @version      1.3.14.7
 //  更新：v1.3.14.5 修复「视频播完不跳下一个视频」——补回网络错误自动切线路与回补未完成任务点，并新增播放完成兜底
 // @description  学习通AI智脑Pro | AI+题库双引擎自动答题 | 视频音频倍速播放 | 字体解密 | 章节自动导航 | 粘贴限制绕过 | 题目一键复制 | 反检测增强 | 作业/考试全自动 | 截图OCR搜题
 // @author       Z-Fovik-RT
@@ -5256,18 +5256,51 @@ function cxai_toNext() {
 
         // 点击章节内 “下一页” 按钮（仅在当前课时尚有页面时使用，避免误跳到下一章节）
         function clickNextPageBtn() {
-            try { var nextBtn = top.document.querySelector('#mainid > .prev_next.next') } catch (_) { return false }
-            if (nextBtn) { nextBtn.click(); return true }
+            var sels = ['#mainid > .prev_next.next', '.prev_next.next', '.jb_btn.next']
+            for (var i = 0; i < sels.length; i++) {
+                var el = null
+                try { el = top.document.querySelector(sels[i]) } catch (_) { el = null }
+                if (el) { try { el.click(); return true } catch (_) { /* 继续试下一个 */ } }
+            }
             return false
         }
 
-        // 点击 "下一章节" 按钮：优先尝试章节内的"下一页/下一节"统一按钮，
-        // 找不到时再退回 #prevNextFocusNext（仅用于章节级跳转）
+        // 点击 "下一章节" 按钮：多选择器 + 文案匹配，兼容新旧版学习通的翻页按钮
         function clickNextChapterBtn() {
-            try { var nextBtn = top.document.querySelector('#mainid > .prev_next.next') } catch (_) { nextBtn = null }
-            if (nextBtn) { nextBtn.click(); return true }
-            try { var focusBtn = top.document.querySelector('#prevNextFocusNext') } catch (_) { focusBtn = null }
-            if (focusBtn) { focusBtn.click(); return true }
+            var sels = ['#mainid > .prev_next.next', '#prevNextFocusNext', '.prev_next.next', '#nextFocus', '.jb_btn.next']
+            for (var i = 0; i < sels.length; i++) {
+                var el = null
+                try { el = top.document.querySelector(sels[i]) } catch (_) { el = null }
+                if (el) { try { el.click(); return true } catch (_) { /* 继续试下一个 */ } }
+            }
+            // 兜底：按文案找可见的「下一节 / 下一章」
+            try {
+                var cands = top.document.querySelectorAll('a,button,span,div')
+                for (var j = 0; j < cands.length; j++) {
+                    var n = cands[j]
+                    var tx = (n.textContent || '').replace(/\s/g, '')
+                    if (!tx || tx.length > 6) continue
+                    if (!/^下一[节章]$/.test(tx)) continue
+                    if (n.offsetParent === null) continue
+                    try { n.click(); return true } catch (_) { /* 继续找 */ }
+                }
+            } catch (_) { /* ignore */ }
+            return false
+        }
+
+        // 跳转下一章节的统一出口：按钮 → 目录节点兜底 → 延迟重试 → 明确报错
+        function goNextChapter(fallbackCurid, retried) {
+            if (clickNextChapterBtn()) return true
+            if (fallbackCurid && cxai_gotoCatalog(fallbackCurid)) {
+                cxai_logger('未找到「下一节」按钮，已直接点击目录中的下一章', 'blue')
+                return true
+            }
+            if (!retried) {
+                cxai_logger('未找到「下一节」按钮，6 秒后重试', 'orange')
+                setTimeout(function () { goNextChapter(fallbackCurid, true) }, 6000)
+                return false
+            }
+            cxai_logger('跳转下一章节失败：请在左侧目录里手动点一下下一节，或刷新页面', 'red')
             return false
         }
 
@@ -5276,9 +5309,9 @@ function cxai_toNext() {
         if (sub && sub.hasNext) {
             cxai_logger('当前课时存在未完成页面（' + (sub.activeIndex + 1) + '/' + sub.total + '），准备切换到下一页', 'blue')
             setTimeout(() => {
-                if (!clickNextPageBtn()) {
-                    cxai_logger('未找到本课时下一页按钮，回退到下一章节跳转', 'orange')
-                    clickNextChapterBtn()
+                if (!clickNextPageBtn() && !clickNextChapterBtn()) {
+                    cxai_logger('本课时下一页按钮未找到，6 秒后重新检测', 'orange')
+                    setTimeout(cxai_toNext, 6000)
                 }
             }, 5000)
             return
@@ -5286,7 +5319,7 @@ function cxai_toNext() {
 
         if (cxaiCfg.review || !cxaiCfg.work) {
             cxai_logger('本课时已无未完成页面，准备切换到下一章节', 'blue')
-            setTimeout(() => { clickNextChapterBtn() }, 5000)
+            setTimeout(() => { goNextChapter(null) }, 5000)
             return
         }
         let _t = []
@@ -5298,6 +5331,13 @@ function cxai_toNext() {
                 _t.push({ 'curid': curid, 'status': status, 'name': name })
             }
         })
+
+        // 目录结构变化导致解析不到章节时，不能直接判定「课程处理完毕」
+        if (_t.length === 0) {
+            cxai_logger('未解析到章节目录，尝试直接点击「下一节」', 'orange')
+            setTimeout(function () { goNextChapter(null) }, 3000)
+            return
+        }
 
         let _curChaterId = (function () {
             try { return $('#coursetree', window.parent.document).find('.posCatalog_active').attr('id'); }
@@ -5328,7 +5368,10 @@ function cxai_toNext() {
                 if (subAgain && subAgain.hasNext) {
                     cxai_logger('兜底检测到本课时仍有未完成页面（' + (subAgain.activeIndex + 1) + '/' + subAgain.total + '），切换到下一页', 'blue')
                     setTimeout(() => {
-                        if (!clickNextPageBtn()) clickNextChapterBtn()
+                        if (!clickNextPageBtn() && !clickNextChapterBtn()) {
+                            cxai_logger('本课时下一页按钮未找到，6 秒后重新检测', 'orange')
+                            setTimeout(cxai_toNext, 6000)
+                        }
                     }, 5000)
                     return
                 }
@@ -5336,7 +5379,7 @@ function cxai_toNext() {
             let t = _t[_curIndex + 1]
             if (t['status'].indexOf('待完成') != -1) {
                 setTimeout(() => {
-                    clickNextChapterBtn()
+                    goNextChapter(t['curid'])
                     cxai_showBox()
                 }, 5000)
                 return
