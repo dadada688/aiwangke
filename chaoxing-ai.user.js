@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通 · AI智脑Pro
 // @namespace    https://github.com/Z-Fovik-RT/chaoxing-ai
-// @version      1.3.14.7
+// @version      1.3.14.9
 //  更新：v1.3.14.5 修复「视频播完不跳下一个视频」——补回网络错误自动切线路与回补未完成任务点，并新增播放完成兜底
 // @description  学习通AI智脑Pro | AI+题库双引擎自动答题 | 视频音频倍速播放 | 字体解密 | 章节自动导航 | 粘贴限制绕过 | 题目一键复制 | 反检测增强 | 作业/考试全自动 | 截图OCR搜题
 // @author       Z-Fovik-RT
@@ -5205,6 +5205,11 @@ function cxai_clickFirstUnfinishedChapter() {
 
 
 function cxai_toNext() {
+    // 防重入：章节完成信号可能同时来自多处（页面轮询 + 任务队列），
+    // 3 秒内重复调用会连点两次「下一节」，直接跳过一整节（表现为跳课）。
+    var _nowToNext = Date.now();
+    if (window._cxaiToNextAt && _nowToNext - window._cxaiToNextAt < 3000) return;
+    window._cxaiToNextAt = _nowToNext;
     cxai_refreshCourseList().then((res) => {
         if (!res) {
             cxai_logger('课程列表为空，5秒后重试', 'red')
@@ -5256,7 +5261,9 @@ function cxai_toNext() {
 
         // 点击章节内 “下一页” 按钮（仅在当前课时尚有页面时使用，避免误跳到下一章节）
         function clickNextPageBtn() {
-            var sels = ['#mainid > .prev_next.next', '.prev_next.next', '.jb_btn.next']
+            // 只认课时内的翻页按钮。不要用 .prev_next.next / .jb_btn.next 这类宽泛选择器，
+            // 否则在部分页面上会点到「下一节」，把本节没看完的页面跳过去（表现为跳课）。
+            var sels = ['#mainid > .prev_next.next']
             for (var i = 0; i < sels.length; i++) {
                 var el = null
                 try { el = top.document.querySelector(sels[i]) } catch (_) { el = null }
@@ -5282,6 +5289,7 @@ function cxai_toNext() {
                     if (!tx || tx.length > 6) continue
                     if (!/^下一[节章]$/.test(tx)) continue
                     if (n.offsetParent === null) continue
+                    if (n.closest && n.closest('#coursetree')) continue
                     try { n.click(); return true } catch (_) { /* 继续找 */ }
                 }
             } catch (_) { /* ignore */ }
@@ -5290,8 +5298,15 @@ function cxai_toNext() {
 
         // 跳转下一章节的统一出口：按钮 → 目录节点兜底 → 延迟重试 → 明确报错
         function goNextChapter(fallbackCurid, retried) {
-            if (clickNextChapterBtn()) return true
+            // 点击冷却：并发调用会连点两下「下一节」，一下跳过一整节（跳课）
+            var _nowGo = Date.now()
+            if (!retried && window._cxaiNextClickAt && _nowGo - window._cxaiNextClickAt < 15000) {
+                cxai_logger('上一步跳转尚未生效，忽略重复跳转', 'gray')
+                return false
+            }
+            if (clickNextChapterBtn()) { window._cxaiNextClickAt = _nowGo; return true }
             if (fallbackCurid && cxai_gotoCatalog(fallbackCurid)) {
+                window._cxaiNextClickAt = _nowGo
                 cxai_logger('未找到「下一节」按钮，已直接点击目录中的下一章', 'blue')
                 return true
             }
@@ -5332,7 +5347,12 @@ function cxai_toNext() {
             }
         })
 
-        // 目录结构变化导致解析不到章节时，不能直接判定「课程处理完毕」
+        // AJAX 返回结构变化导致解析不到章节时，改为从页面左侧目录 DOM 再解析一次
+        if (_t.length === 0) {
+            _t = cxai_parseCatalogFromDom()
+            if (_t.length > 0) cxai_logger('已从页面目录重新解析到 ' + _t.length + ' 个章节', 'blue')
+        }
+        // 仍然为空时，只前进一步，绝不从头遍历目录
         if (_t.length === 0) {
             cxai_logger('未解析到章节目录，尝试直接点击「下一节」', 'orange')
             setTimeout(function () { goNextChapter(null) }, 3000)
@@ -5340,12 +5360,28 @@ function cxai_toNext() {
         }
 
         let _curChaterId = (function () {
-            try { return $('#coursetree', window.parent.document).find('.posCatalog_active').attr('id'); }
-            catch (_) { return null; }
+            try {
+                var pdoc = window.parent.document;
+                var root = pdoc.querySelector('#coursetree') || pdoc;
+                var el = root.querySelector('.posCatalog_active')
+                    || root.querySelector('.posCatalog_select.active')
+                    || root.querySelector('.posCatalog_select.current')
+                    || root.querySelector('li.active .posCatalog_select')
+                    || root.querySelector('li.current .posCatalog_select');
+                if (el) return el.id || null;
+                // 兜底：用地址栏里的 knowledgeid 拼出目录 id（形如 cur12345）
+                var p = cxai_parseUrlParams();
+                return (p && p['knowledgeid']) ? ('cur' + p['knowledgeid']) : null;
+            } catch (_) { return null; }
         })();
         let _curIndex = _t.findIndex((item) => item['curid'] == _curChaterId)
-        // 找不到当前章节时从列表头开始，避免 _t[-1] 取到 undefined 后崩溃
-        if (_curIndex < 0) _curIndex = 0
+        if (_curIndex < 0) {
+            // 定位不到当前章节时，绝不能从目录头开始遍历找「待完成」，
+            // 那样会直接跳到别的章节（表现为跳课）。这里只尝试前进一步。
+            cxai_logger('无法定位当前章节，改为直接点击「下一节」', 'orange')
+            setTimeout(function () { goNextChapter(null) }, 3000)
+            return
+        }
 
         // 优先回补当前章节之前的未完成任务点（例如视频网络错误导致被跳过）
         var _backfill = cxai_findPrevUnfinished(_t, _curIndex)
@@ -5605,6 +5641,35 @@ function cxai_gotoCatalog(curid) {
     return false;
 }
 
+// 从页面左侧目录 DOM 解析章节列表（AJAX 返回结构变化时的兜底）
+function cxai_parseCatalogFromDom() {
+    try {
+        var pd = (window.parent && window.parent.document) ? window.parent.document : document;
+        var root = pd.querySelector('#coursetree');
+        if (!root) return [];
+        var nodes = root.querySelectorAll('.posCatalog_select');
+        if (nodes.length === 0) nodes = root.querySelectorAll('[id^="cur"]');
+        var out = [];
+        for (var i = 0; i < nodes.length; i++) {
+            var el = nodes[i];
+            var id = el.id || '';
+            if (!id || id.indexOf('cur') === -1) continue;
+            var li = el.closest('li') || el.parentElement;
+            var nameEl = el.querySelector('.posCatalog_name') || el;
+            var name = nameEl.getAttribute('title') || nameEl.textContent || '';
+            var statusEl = li ? li.querySelector('.prevHoverTips') : null;
+            var status = statusEl ? statusEl.textContent : '';
+            if (!status && li) {
+                var cls = li.className || '';
+                if (/not-finished|unfinish|orange|todo/.test(cls)) status = '待完成';
+                else if (/finished|done|complete/.test(cls)) status = '已完成';
+            }
+            out.push({ curid: id, status: status, name: String(name).trim() });
+        }
+        return out;
+    } catch (_e) { return [] }
+}
+
 function cxai_missonVideo(dom, obj) {
     const { isPassed, otherInfo, property } = obj;
     const { _jobid: jobId, name, objectid: objectId, module } = property;
@@ -5731,17 +5796,25 @@ function cxai_missonVideo(dom, obj) {
                 cxai_logger(`${name} - ${mediaType} 播放完成（${reason}），准备处理下一个任务`, 'green');
                 setTimeout(cxai_switchMission, 1000);
             };
+            var _cxaiFullCount = 0;
             var _cxaiFinishWatch = setInterval(function () {
                 if (_cxaiSwitched) return;
                 try {
                     var m = doc.querySelector('video') || doc.querySelector('audio') || media;
+                    // 1) 浏览器标准结束：最可靠
                     if (m && m.ended === true) { _cxaiFinishVideo('ended'); return; }
-                    if (m && isFinite(m.duration) && m.duration > 0 && m.currentTime >= m.duration - 0.5) {
-                        _cxaiFinishVideo('进度已满'); return;
-                    }
+                    // 2) 超星任务点完成标记：平台自己认定，最可靠
                     if (dom && dom.length && dom[0] && dom[0].closest) {
                         var ct = dom[0].closest('.ans-attach-ct, .ans-job-ct');
                         if (ct && /ans-job-finished/.test(ct.className)) { _cxaiFinishVideo('任务点已完成'); return; }
+                    }
+                    // 3) 进度接近片尾：分片/分段视频的 duration 可能只是当前分片长度，
+                    //    单次命中就切会误跳（表现为跳课），所以要求连续 3 次（约 9 秒）都满才算。
+                    if (m && isFinite(m.duration) && m.duration > 0 && m.currentTime >= m.duration - 0.5) {
+                        _cxaiFullCount++;
+                        if (_cxaiFullCount >= 3) { _cxaiFinishVideo('进度已满'); return; }
+                    } else {
+                        _cxaiFullCount = 0;
                     }
                 } catch (_e) { /* empty */ }
             }, 3000);
